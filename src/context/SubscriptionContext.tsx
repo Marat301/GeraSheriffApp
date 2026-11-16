@@ -42,7 +42,41 @@ const SubscriptionContext = createContext<SubscriptionContextValue | null>(null)
 
 function hasPremium(info: CustomerInfo | null): boolean {
   if (!info) return false;
-  return typeof info.entitlements.active[RC_ENTITLEMENT_ID] !== 'undefined';
+
+  // Preferred: RevenueCat entitlement
+  if (typeof info.entitlements.active[RC_ENTITLEMENT_ID] !== 'undefined') {
+    return true;
+  }
+  // Any active entitlement (misnamed entitlement in dashboard still unlocks)
+  if (Object.keys(info.entitlements.active).length > 0) {
+    return true;
+  }
+
+  // Fallback: Apple/RC product ownership (entitlement attach lag / misconfig)
+  const owned = new Set(info.allPurchasedProductIdentifiers ?? []);
+  if (owned.has(RC_PRODUCT_IDS.monthly) || owned.has(RC_PRODUCT_IDS.lifetime)) {
+    return true;
+  }
+  if ((info.activeSubscriptions ?? []).some((id) => id === RC_PRODUCT_IDS.monthly)) {
+    return true;
+  }
+  if (
+    (info.nonSubscriptionTransactions ?? []).some(
+      (tx) => tx.productIdentifier === RC_PRODUCT_IDS.lifetime
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function purchaseDebugSummary(info: CustomerInfo): string {
+  const ents = Object.keys(info.entitlements.active);
+  const products = info.allPurchasedProductIdentifiers ?? [];
+  return `Active entitlements: ${ents.length ? ents.join(', ') : '(none)'}\nPurchased products: ${
+    products.length ? products.join(', ') : '(none)'
+  }`;
 }
 
 function errorMessage(err: unknown): string {
@@ -144,13 +178,39 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
           return false;
         }
         const { customerInfo } = await Purchases.purchasePackage(pkg);
-        const ok = hasPremium(customerInfo);
+        let ok = hasPremium(customerInfo);
+        if (!ok) {
+          // Apple can finish before RevenueCat entitlement sync catches up
+          await Purchases.syncPurchases();
+          const refreshed = await Purchases.getCustomerInfo();
+          ok = hasPremium(refreshed);
+        }
         setIsPro(ok);
+        if (!ok) {
+          Alert.alert(
+            'Purchase received',
+            'Apple confirmed the purchase, but premium is not unlocked yet. Tap Restore purchases. If it still fails, the lifetime product may not be attached to the gera_sheriff_premium entitlement in RevenueCat.'
+          );
+        }
         return ok;
       } catch (err) {
         const code = (err as PurchasesError)?.code;
         if (code === PURCHASES_ERROR_CODE.PURCHASE_CANCELLED_ERROR) {
           return false;
+        }
+        // Already owned in Sandbox — treat as success path via restore/sync
+        if (code === PURCHASES_ERROR_CODE.PRODUCT_ALREADY_PURCHASED_ERROR) {
+          await Purchases.syncPurchases();
+          const info = await Purchases.getCustomerInfo();
+          const ok = hasPremium(info);
+          setIsPro(ok);
+          if (!ok) {
+            Alert.alert(
+              'Already purchased',
+              'Apple says you already own this. Tap Restore purchases to unlock.'
+            );
+          }
+          return ok;
         }
         Alert.alert('Purchase unavailable', errorMessage(err));
         return false;
@@ -165,13 +225,14 @@ export function SubscriptionProvider({ children }: { children: React.ReactNode }
       return true;
     }
     try {
+      await Purchases.syncPurchases();
       const info = await Purchases.restorePurchases();
       const ok = hasPremium(info);
       setIsPro(ok);
       if (!ok) {
         Alert.alert(
           'No purchases found',
-          'We could not find an active subscription or lifetime purchase for this Apple/Google account.'
+          `We could not find an active subscription or lifetime purchase for this Apple/Google account.\n\n${purchaseDebugSummary(info)}`
         );
       }
       return ok;
